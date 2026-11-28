@@ -1,6 +1,7 @@
 package main
 
 import (
+	"sync"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -35,6 +36,7 @@ type Log struct {
 type DB struct {
 	log   *Log
 	index map[string]Index
+	mu sync.RWMutex
 }
 
 func Open(path string) (*DB, error) {
@@ -140,6 +142,8 @@ func (l *Log) Append(r *Record) (int64, error) {
 }
 
 func (db *DB) Put(key, value string) error {
+	db.mu.Lock()
+	defer db.mu.Unlock()
 	rec := &Record{
 		timestamp: time.Now().UnixNano(),
 		key:       []byte(key),
@@ -158,6 +162,8 @@ func (db *DB) Put(key, value string) error {
 }
 
 func (db *DB) Get(key string) (string, error) {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
 	Ind, ok := db.index[key]
 	if !ok {
 		return "", ErrNotFound
@@ -170,6 +176,8 @@ func (db *DB) Get(key string) (string, error) {
 }
 
 func (db *DB) Delete(key string) error {
+	db.mu.Lock()
+	defer db.mu.Unlock()
 	if _, ok := db.index[key]; !ok {
 		return ErrNotFound
 	}
@@ -184,6 +192,15 @@ func (db *DB) Delete(key string) error {
 	}
 	delete(db.index, key)
 	return nil
+}
+
+func (db *DB) Close() error {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if err := db.log.file.Sync(); err != nil {
+		return err
+	}
+	return db.log.file.Close()
 }
 
 func main() {
