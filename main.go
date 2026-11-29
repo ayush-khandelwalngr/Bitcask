@@ -1,19 +1,43 @@
 package main
 
 import (
-	"sync"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash/crc32"
 	"log"
 	"os"
+	"sync"
 	"time"
 )
 
 const headerSize = 21 // crc(4) + timestamp(8) + keyLen(4) + valueLen(4) + tombstone(1)
 
 var ErrNotFound = errors.New("key not found")
+
+type SyncPolicy int
+
+const (
+	SyncNever SyncPolicy = iota
+	SyncAlways
+	SyncInterval
+)
+
+type Options struct {
+	SyncPolicy   SyncPolicy
+	SyncInterval time.Duration
+}
+
+type Log struct {
+	file       *os.File
+	nextOffset int64
+}
+
+type Index struct {
+	timestamp int64
+	valuePos  int64
+	valueSize int64
+}
 
 type Record struct {
 	timestamp int64
@@ -22,141 +46,201 @@ type Record struct {
 	tombstone bool
 }
 
-type Index struct {
-	valuePos  int64
-	valueSize int64
-	timestamp int64
-}
-
-type Log struct {
-	file       *os.File
-	nextOffset int64
-}
-
 type DB struct {
-	log   *Log
-	index map[string]Index
-	mu sync.RWMutex
+	log       *Log
+	index     map[string]Index
+	mu        sync.RWMutex
+	done      chan struct{}
+	policy    SyncPolicy
+	wg        sync.WaitGroup
+	closeOnce sync.Once
 }
 
 func Open(path string) (*DB, error) {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o644) // O_TRUNC: temporary
+	return OpenWithOptions(path, Options{})
+}
+
+func OpenWithOptions(path string, opts Options) (*DB, error) {
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o644)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("opening %s: %w", path, err)
 	}
 
 	data, err := os.ReadFile(path)
 	if err != nil {
-		f.Close()
-		return nil, err
+		file.Close()
+		return nil, fmt.Errorf("reading %s: %w", path, err)
 	}
 
 	db := &DB{
-		index: make(map[string]Index),
+		index:  make(map[string]Index),
+		done:   make(chan struct{}),
+		policy: opts.SyncPolicy,
 	}
 
-	lastRec := db.ReAdd(data)
-	if lastRec < int64(len(data)) {
-		if err := f.Truncate(lastRec); err != nil {
-			f.Close()
+	startPoint := db.ReAdd(data)
+	if startPoint < int64(len(data)) {
+		if err := file.Truncate(startPoint); err != nil {
+			file.Close()
 			return nil, err
 		}
 	}
 
-	db.log = &Log{file: f, nextOffset: lastRec}
+	db.log = &Log{file: file, nextOffset: startPoint}
 
+	if opts.SyncPolicy == SyncInterval {
+		syncInterval := opts.SyncInterval
+		if syncInterval <= 0 {
+			syncInterval = time.Second
+		}
+
+		db.wg.Add(1)
+		go db.SyncLoop(syncInterval)
+	}
 	return db, nil
 }
 
-func (r *Record) Encode() []byte {
-	buf := make([]byte, headerSize+len(r.key)+len(r.value))
-	binary.LittleEndian.PutUint64(buf[4:12], uint64(r.timestamp))
-	binary.LittleEndian.PutUint32(buf[12:16], uint32(len(r.key)))
-	binary.LittleEndian.PutUint32(buf[16:20], uint32(len(r.value)))
-	if r.tombstone {
-		buf[20] = 1
+func (db *DB) SyncLoop(interval time.Duration) {
+	defer db.wg.Done()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ticker.C:
+			// No db.mu here: os.File is safe for concurrent use, and a slow
+			// fsync must not block Put and Get.
+			if err := db.log.file.Sync(); err != nil {
+				log.Printf("sync: %v", err)
+			}
+		case <-db.done:
+			return
+		}
 	}
-	copy(buf[headerSize:], r.key)
-	copy(buf[headerSize+len(r.key):], r.value)
-	binary.LittleEndian.PutUint32(buf[0:4], crc32.ChecksumIEEE(buf[4:]))
-	return buf
 }
 
-func DecodeRecord(buf []byte) (*Record, error) { // 4(crc) + 8(timestamp) + 4(keyLen) + 4(valueLen) + 1(tombstone)
-	if len(buf) < headerSize {
-		return nil, errors.New("buffer too small")
-	}
+// ReAdd replays the log into the index and returns the offset where the last
+// good record ends. It runs inside Open, before the DB is shared, and must not
+// call Put/Delete/Get: those take db.mu, and db.log does not exist yet.
+func (db *DB) ReAdd(fileData []byte) int64 {
+	db.mu.Lock()
+	defer db.mu.Unlock()
 
-	crc := binary.LittleEndian.Uint32(buf[0:4])
-	keyLen := binary.LittleEndian.Uint32(buf[12 : 16])
-	valueLen := binary.LittleEndian.Uint32(buf[16 : 20])
-		
-	total := headerSize + int(keyLen) + int(valueLen)
-	if len(buf) < int(total) {
-		return nil, errors.New("buffer too small for key and value")
-	}
+	var startingPoint int64
 
-	if crc32.ChecksumIEEE(buf[4:total]) != crc {
-		return nil, errors.New("crc mismatch")
-	}
-
-	rec := &Record{
-		timestamp: int64(binary.LittleEndian.Uint64(buf[4:12])),
-		key:       buf[headerSize : headerSize+int(keyLen)],
-		value:     buf[headerSize+int(keyLen) : total],
-		tombstone: buf[20] == 1,
-	}
-
-	return rec, nil
-}
-
-func (db *DB) ReAdd(data []byte) int64 { 
-	var offset int64 = 0
-	for offset < int64(len(data)) {
-		rec, err := DecodeRecord(data[offset:])
+	for startingPoint < int64(len(fileData)) {
+		record, err := DecodeRecord(fileData[startingPoint:])
 		if err != nil {
 			break
 		}
-		if !rec.tombstone {
-			db.index[string(rec.key)] = Index{
-				valuePos:  offset + headerSize + int64(len(rec.key)),
-				valueSize: int64(len(rec.value)),
-				timestamp: rec.timestamp,
-			}
+
+		if record.tombstone {
+			delete(db.index, string(record.key))
 		} else {
-			delete(db.index, string(rec.key))
+			db.index[string(record.key)] = Index{
+				timestamp: record.timestamp,
+				valueSize: int64(len(record.value)),
+				valuePos:  startingPoint + headerSize + int64(len(record.key)),
+			}
 		}
-		offset += headerSize + int64(len(rec.key)) + int64(len(rec.value))
+
+		startingPoint += int64(headerSize + len(record.key) + len(record.value))
 	}
-	return offset
+	return startingPoint
 }
 
-func (l *Log) Append(r *Record) (int64, error) {
-	buf := r.Encode()
-	start := l.nextOffset
-	if _, err := l.file.Write(buf); err != nil {
+func DecodeRecord(data []byte) (*Record, error) {
+	if len(data) < headerSize {
+		return nil, errors.New("data too short for a header")
+	}
+	crc := binary.LittleEndian.Uint32(data[0:4])
+	timestamp := int64(binary.LittleEndian.Uint64(data[4:12]))
+	// Convert to int BEFORE adding, so a corrupt header cannot wrap a uint32.
+	keyLen := int(binary.LittleEndian.Uint32(data[12:16]))
+	valueLen := int(binary.LittleEndian.Uint32(data[16:20]))
+	tombstone := data[20] == 1
+
+	totalLen := headerSize + keyLen + valueLen
+	if len(data) < totalLen {
+		return nil, errors.New("data too short for key and value")
+	}
+
+	if crc != crc32.ChecksumIEEE(data[4:totalLen]) {
+		return nil, errors.New("crc mismatch")
+	}
+
+	return &Record{
+		timestamp: timestamp,
+		key:       data[headerSize : headerSize+keyLen],
+		value:     data[headerSize+keyLen : totalLen],
+		tombstone: tombstone,
+	}, nil
+}
+
+func (r *Record) Encode() []byte {
+	data := make([]byte, headerSize+len(r.key)+len(r.value))
+
+	binary.LittleEndian.PutUint64(data[4:12], uint64(r.timestamp))
+	binary.LittleEndian.PutUint32(data[12:16], uint32(len(r.key)))
+	binary.LittleEndian.PutUint32(data[16:20], uint32(len(r.value)))
+	if r.tombstone {
+		data[20] = 1
+	}
+	copy(data[headerSize:], r.key)
+	copy(data[headerSize+len(r.key):], r.value)
+
+	// CRC last: it covers everything after itself.
+	binary.LittleEndian.PutUint32(data[0:4], crc32.ChecksumIEEE(data[4:]))
+	return data
+}
+
+func (l *Log) Append(record *Record) (int64, error) {
+	data := record.Encode()
+
+	nowStartingPoint := l.nextOffset
+	if _, err := l.file.Write(data); err != nil {
 		return 0, err
 	}
-	l.nextOffset += int64(len(buf))
-	return start, nil
+
+	l.nextOffset += int64(len(data))
+	return nowStartingPoint, nil
+}
+
+// appendRecord is the only place that writes records, so Put and Delete both
+// follow the sync policy. The caller must hold db.mu.
+func (db *DB) appendRecord(record *Record) (int64, error) {
+	offset, err := db.log.Append(record)
+	if err != nil {
+		return 0, err
+	}
+
+	if db.policy == SyncAlways {
+		if err := db.log.file.Sync(); err != nil {
+			return 0, err
+		}
+	}
+	return offset, nil
 }
 
 func (db *DB) Put(key, value string) error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
-	rec := &Record{
-		timestamp: time.Now().UnixNano(),
+
+	record := &Record{
 		key:       []byte(key),
 		value:     []byte(value),
+		timestamp: time.Now().UnixNano(),
 	}
-	off, err := db.log.Append(rec)
+
+	recordStart, err := db.appendRecord(record)
 	if err != nil {
 		return err
 	}
+
 	db.index[key] = Index{
-		valuePos:  off + headerSize + int64(len(key)),
+		timestamp: record.timestamp,
+		valuePos:  recordStart + headerSize + int64(len(key)), // key length, not value length
 		valueSize: int64(len(value)),
-		timestamp: rec.timestamp,
 	}
 	return nil
 }
@@ -164,20 +248,23 @@ func (db *DB) Put(key, value string) error {
 func (db *DB) Get(key string) (string, error) {
 	db.mu.RLock()
 	defer db.mu.RUnlock()
-	Ind, ok := db.index[key]
+
+	index, ok := db.index[key]
 	if !ok {
 		return "", ErrNotFound
 	}
-	buf := make([]byte, Ind.valueSize)
-	if _, err := db.log.file.ReadAt(buf, Ind.valuePos); err != nil {
+
+	value := make([]byte, index.valueSize)
+	if _, err := db.log.file.ReadAt(value, index.valuePos); err != nil {
 		return "", err
 	}
-	return string(buf), nil
+	return string(value), nil
 }
 
 func (db *DB) Delete(key string) error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
+
 	if _, ok := db.index[key]; !ok {
 		return ErrNotFound
 	}
@@ -187,7 +274,7 @@ func (db *DB) Delete(key string) error {
 		key:       []byte(key),
 		tombstone: true,
 	}
-	if _, err := db.log.Append(rec); err != nil {
+	if _, err := db.appendRecord(rec); err != nil {
 		return err
 	}
 	delete(db.index, key)
@@ -195,24 +282,32 @@ func (db *DB) Delete(key string) error {
 }
 
 func (db *DB) Close() error {
-	db.mu.Lock()
-	defer db.mu.Unlock()
-	if err := db.log.file.Sync(); err != nil {
-		return err
-	}
-	return db.log.file.Close()
+	var err error
+	db.closeOnce.Do(func() {
+		close(db.done)
+		db.wg.Wait() // stop the sync loop before closing the file
+		db.mu.Lock()
+		defer db.mu.Unlock()
+		if db.log != nil && db.log.file != nil {
+			err = db.log.file.Sync()
+			if cerr := db.log.file.Close(); err == nil {
+				err = cerr
+			}
+		}
+	})
+	return err
 }
 
 func main() {
 	if len(os.Args) < 2 {
-		log.Fatal("usage: go run main.go <write|read|delete|dump> [key]")
+		log.Fatal("usage: go run . <write|read|delete|dump> [key]")
 	}
 
-	db, err := Open("bitcask.log")
+	db, err := OpenWithOptions("bitcask.log", Options{SyncPolicy: SyncAlways})
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer db.log.file.Close()
+	defer db.Close()
 
 	switch os.Args[1] {
 	case "write":
@@ -247,9 +342,11 @@ func main() {
 		fmt.Printf("deleted %q\n", key)
 
 	case "dump":
+		db.mu.RLock()
 		fmt.Println("index has", len(db.index), "keys, file ends at", db.log.nextOffset)
 		for k, e := range db.index {
 			fmt.Printf("  %q -> valuePos=%d valueSize=%d\n", k, e.valuePos, e.valueSize)
 		}
+		db.mu.RUnlock()
 	}
 }
