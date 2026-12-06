@@ -17,7 +17,7 @@ func BenchmarkReadAtManyHandles(b *testing.B) {
 	const handles = 16
 	files := make([]*os.File, handles)
 	for i := range files {
-		f, err := os.Open(db.log.file.Name())
+		f, err := os.Open(db.active.file.Name())
 		if err != nil {
 			b.Fatal(err)
 		}

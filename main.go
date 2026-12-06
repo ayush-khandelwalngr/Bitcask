@@ -7,6 +7,10 @@ import (
 	"hash/crc32"
 	"log"
 	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -28,12 +32,14 @@ type Options struct {
 	SyncInterval time.Duration
 }
 
-type Log struct {
+type Segment struct {
+	id         uint32
 	file       *os.File
 	nextOffset int64
 }
 
 type Index struct {
+	segmentId uint32
 	timestamp int64
 	valuePos  int64
 	valueSize int64
@@ -47,8 +53,9 @@ type Record struct {
 }
 
 type DB struct {
-	log       *Log
+	active    *Segment
 	index     map[string]Index
+	segments  map[uint32]*Segment
 	mu        sync.RWMutex
 	done      chan struct{}
 	policy    SyncPolicy
@@ -56,11 +63,62 @@ type DB struct {
 	closeOnce sync.Once
 }
 
-func Open(path string) (*DB, error) {
-	return OpenWithOptions(path, Options{})
+func segmentPath(dir string, id uint32) string {
+	return filepath.Join(dir, fmt.Sprintf("%06d.log", id))
 }
 
-func OpenWithOptions(path string, opts Options) (*DB, error) {
+// listSegmentIds returns the ids of the segment files in dir, sorted
+// numerically. Anything that is not "<number>.log" is ignored.
+func listSegmentIds(dir string) ([]uint32, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+
+	var ids []uint32
+
+	for _, entry := range entries {
+		name := entry.Name()
+
+		if entry.IsDir() || filepath.Ext(name) != ".log" {
+			continue
+		}
+
+		n, err := strconv.ParseUint(strings.TrimSuffix(name, ".log"), 10, 32)
+		if err != nil {
+			continue
+		}
+
+		ids = append(ids, uint32(n))
+	}
+
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	return ids, nil
+}
+
+func Open(dir string) (*DB, error) {
+	return OpenWithOptions(dir, Options{})
+}
+
+func OpenWithOptions(dir string, opts Options) (*DB, error) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+
+	ids, err := listSegmentIds(dir)
+	if err != nil {
+		return nil, err
+	}
+
+	if len(ids) == 0 {
+		ids = []uint32{1}
+	}
+
+	// This step replays only the newest segment. Recovery across all
+	// segments comes with rotation.
+	id := ids[len(ids)-1]
+	path := segmentPath(dir, id)
+
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o644)
 	if err != nil {
 		return nil, fmt.Errorf("opening %s: %w", path, err)
@@ -73,12 +131,13 @@ func OpenWithOptions(path string, opts Options) (*DB, error) {
 	}
 
 	db := &DB{
-		index:  make(map[string]Index),
-		done:   make(chan struct{}),
-		policy: opts.SyncPolicy,
+		index:    make(map[string]Index),
+		done:     make(chan struct{}),
+		policy:   opts.SyncPolicy,
+		segments: make(map[uint32]*Segment),
 	}
 
-	startPoint := db.ReAdd(data)
+	startPoint := db.ReAdd(data, id)
 	if startPoint < int64(len(data)) {
 		if err := file.Truncate(startPoint); err != nil {
 			file.Close()
@@ -86,7 +145,8 @@ func OpenWithOptions(path string, opts Options) (*DB, error) {
 		}
 	}
 
-	db.log = &Log{file: file, nextOffset: startPoint}
+	db.active = &Segment{id: id, file: file, nextOffset: startPoint}
+	db.segments[id] = db.active
 
 	if opts.SyncPolicy == SyncInterval {
 		syncInterval := opts.SyncInterval
@@ -109,8 +169,10 @@ func (db *DB) SyncLoop(interval time.Duration) {
 		select {
 		case <-ticker.C:
 			// No db.mu here: os.File is safe for concurrent use, and a slow
-			// fsync must not block Put and Get.
-			if err := db.log.file.Sync(); err != nil {
+			// fsync must not block Put and Get. This reads db.active without
+			// a lock, which is safe only while the active segment never
+			// changes. Rotation will need to change this.
+			if err := db.active.file.Sync(); err != nil {
 				log.Printf("sync: %v", err)
 			}
 		case <-db.done:
@@ -119,10 +181,11 @@ func (db *DB) SyncLoop(interval time.Duration) {
 	}
 }
 
-// ReAdd replays the log into the index and returns the offset where the last
-// good record ends. It runs inside Open, before the DB is shared, and must not
-// call Put/Delete/Get: those take db.mu, and db.log does not exist yet.
-func (db *DB) ReAdd(fileData []byte) int64 {
+// ReAdd replays one segment's bytes into the index and returns the offset
+// where the last good record ends. id is the segment the bytes came from.
+// It runs inside Open, before the DB is shared, and must not call
+// Put/Delete/Get: those take db.mu, and db.active is not set yet.
+func (db *DB) ReAdd(fileData []byte, id uint32) int64 {
 	db.mu.Lock()
 	defer db.mu.Unlock()
 
@@ -141,6 +204,7 @@ func (db *DB) ReAdd(fileData []byte) int64 {
 				timestamp: record.timestamp,
 				valueSize: int64(len(record.value)),
 				valuePos:  startingPoint + headerSize + int64(len(record.key)),
+				segmentId: id,
 			}
 		}
 
@@ -194,28 +258,28 @@ func (r *Record) Encode() []byte {
 	return data
 }
 
-func (l *Log) Append(record *Record) (int64, error) {
+func (segment *Segment) Append(record *Record) (int64, error) {
 	data := record.Encode()
 
-	nowStartingPoint := l.nextOffset
-	if _, err := l.file.Write(data); err != nil {
+	nowStartingPoint := segment.nextOffset
+	if _, err := segment.file.Write(data); err != nil {
 		return 0, err
 	}
 
-	l.nextOffset += int64(len(data))
+	segment.nextOffset += int64(len(data))
 	return nowStartingPoint, nil
 }
 
 // appendRecord is the only place that writes records, so Put and Delete both
 // follow the sync policy. The caller must hold db.mu.
 func (db *DB) appendRecord(record *Record) (int64, error) {
-	offset, err := db.log.Append(record)
+	offset, err := db.active.Append(record)
 	if err != nil {
 		return 0, err
 	}
 
 	if db.policy == SyncAlways {
-		if err := db.log.file.Sync(); err != nil {
+		if err := db.active.file.Sync(); err != nil {
 			return 0, err
 		}
 	}
@@ -241,6 +305,7 @@ func (db *DB) Put(key, value string) error {
 		timestamp: record.timestamp,
 		valuePos:  recordStart + headerSize + int64(len(key)), // key length, not value length
 		valueSize: int64(len(value)),
+		segmentId: db.active.id,
 	}
 	return nil
 }
@@ -254,8 +319,12 @@ func (db *DB) Get(key string) (string, error) {
 		return "", ErrNotFound
 	}
 
+	segment, ok := db.segments[index.segmentId]
+	if !ok {
+		return "", fmt.Errorf("segment %d missing", index.segmentId)
+	}
 	value := make([]byte, index.valueSize)
-	if _, err := db.log.file.ReadAt(value, index.valuePos); err != nil {
+	if _, err := segment.file.ReadAt(value, index.valuePos); err != nil {
 		return "", err
 	}
 	return string(value), nil
@@ -285,12 +354,15 @@ func (db *DB) Close() error {
 	var err error
 	db.closeOnce.Do(func() {
 		close(db.done)
-		db.wg.Wait() // stop the sync loop before closing the file
+		db.wg.Wait() // stop the sync loop before closing the files
 		db.mu.Lock()
 		defer db.mu.Unlock()
-		if db.log != nil && db.log.file != nil {
-			err = db.log.file.Sync()
-			if cerr := db.log.file.Close(); err == nil {
+
+		for _, segment := range db.segments {
+			if serr := segment.file.Sync(); serr != nil && err == nil {
+				err = serr
+			}
+			if cerr := segment.file.Close(); cerr != nil && err == nil {
 				err = cerr
 			}
 		}
@@ -303,7 +375,7 @@ func main() {
 		log.Fatal("usage: go run . <write|read|delete|dump> [key]")
 	}
 
-	db, err := OpenWithOptions("bitcask.log", Options{SyncPolicy: SyncAlways})
+	db, err := OpenWithOptions("data", Options{SyncPolicy: SyncAlways})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -343,9 +415,9 @@ func main() {
 
 	case "dump":
 		db.mu.RLock()
-		fmt.Println("index has", len(db.index), "keys, file ends at", db.log.nextOffset)
+		fmt.Println("index has", len(db.index), "keys, active segment", db.active.id, "ends at", db.active.nextOffset)
 		for k, e := range db.index {
-			fmt.Printf("  %q -> valuePos=%d valueSize=%d\n", k, e.valuePos, e.valueSize)
+			fmt.Printf("  %q -> segment=%d valuePos=%d valueSize=%d\n", k, e.segmentId, e.valuePos, e.valueSize)
 		}
 		db.mu.RUnlock()
 	}

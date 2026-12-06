@@ -59,13 +59,25 @@ func mustBeMissing(t *testing.T, db *DB, k string) {
 	}
 }
 
-func fileSize(t *testing.T, path string) int64 {
+// fileSize returns the total size of all segment files in dir.
+func fileSize(t *testing.T, dir string) int64 {
 	t.Helper()
-	st, err := os.Stat(path)
+	entries, err := os.ReadDir(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return st.Size()
+	var total int64
+	for _, e := range entries {
+		if e.IsDir() || filepath.Ext(e.Name()) != ".log" {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			t.Fatal(err)
+		}
+		total += info.Size()
+	}
+	return total
 }
 
 // seed writes the three-key example: records of 30, 29 and 38 bytes, 97 total.
@@ -175,7 +187,7 @@ func TestTornTail(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Truncate(path, 97-5); err != nil {
+	if err := os.Truncate(segmentPath(path, 1), 97-5); err != nil {
 		t.Fatal(err)
 	}
 
@@ -201,7 +213,7 @@ func TestCorruptByte(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	f, err := os.OpenFile(path, os.O_RDWR, 0o644)
+	f, err := os.OpenFile(segmentPath(path, 1), os.O_RDWR, 0o644)
 	if err != nil {
 		t.Fatal(err)
 	}

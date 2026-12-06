@@ -65,7 +65,7 @@ func BenchmarkReadAtOnly(b *testing.B) {
 		i := 0
 		for pb.Next() {
 			e := db.index[keys[i%benchKeys]]
-			if _, err := db.log.file.ReadAt(buf[:e.valueSize], e.valuePos); err != nil {
+			if _, err := db.active.file.ReadAt(buf[:e.valueSize], e.valuePos); err != nil {
 				b.Error(err)
 				return
 			}
