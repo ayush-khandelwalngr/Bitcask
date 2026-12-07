@@ -16,6 +16,7 @@ import (
 )
 
 const headerSize = 21 // crc(4) + timestamp(8) + keyLen(4) + valueLen(4) + tombstone(1)
+const defaultMaxSegmentSize = 64 << 20
 
 var ErrNotFound = errors.New("key not found")
 
@@ -28,8 +29,9 @@ const (
 )
 
 type Options struct {
-	SyncPolicy   SyncPolicy
-	SyncInterval time.Duration
+	SyncPolicy     SyncPolicy
+	SyncInterval   time.Duration
+	MaxSegmentSize uint32
 }
 
 type Segment struct {
@@ -53,14 +55,16 @@ type Record struct {
 }
 
 type DB struct {
-	active    *Segment
-	index     map[string]Index
-	segments  map[uint32]*Segment
-	mu        sync.RWMutex
-	done      chan struct{}
-	policy    SyncPolicy
-	wg        sync.WaitGroup
-	closeOnce sync.Once
+	active         *Segment
+	index          map[string]Index
+	segments       map[uint32]*Segment
+	mu             sync.RWMutex
+	done           chan struct{}
+	policy         SyncPolicy
+	wg             sync.WaitGroup
+	closeOnce      sync.Once
+	maxSegmentSize uint64
+	dir            string
 }
 
 func segmentPath(dir string, id uint32) string {
@@ -130,11 +134,18 @@ func OpenWithOptions(dir string, opts Options) (*DB, error) {
 		return nil, fmt.Errorf("reading %s: %w", path, err)
 	}
 
+	maxSize := uint64(opts.MaxSegmentSize)
+	if maxSize == 0 {
+		maxSize = defaultMaxSegmentSize
+	}
+
 	db := &DB{
-		index:    make(map[string]Index),
-		done:     make(chan struct{}),
-		policy:   opts.SyncPolicy,
-		segments: make(map[uint32]*Segment),
+		index:          make(map[string]Index),
+		done:           make(chan struct{}),
+		policy:         opts.SyncPolicy,
+		segments:       make(map[uint32]*Segment),
+		dir:            dir,
+		maxSegmentSize: maxSize,
 	}
 
 	startPoint := db.ReAdd(data, id)
@@ -168,11 +179,15 @@ func (db *DB) SyncLoop(interval time.Duration) {
 	for {
 		select {
 		case <-ticker.C:
+			db.mu.RLock()
+			f := db.active.file
+			db.mu.RUnlock()
+
 			// No db.mu here: os.File is safe for concurrent use, and a slow
 			// fsync must not block Put and Get. This reads db.active without
 			// a lock, which is safe only while the active segment never
 			// changes. Rotation will need to change this.
-			if err := db.active.file.Sync(); err != nil {
+			if err := f.Sync(); err != nil {
 				log.Printf("sync: %v", err)
 			}
 		case <-db.done:
@@ -270,9 +285,53 @@ func (segment *Segment) Append(record *Record) (int64, error) {
 	return nowStartingPoint, nil
 }
 
+func syncDir(dir string) error {
+	directory, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+
+	defer directory.Close()
+	return directory.Sync()
+}
+
+func (db *DB) Rotate() error {
+	if err := db.active.file.Sync(); err != nil {
+		return err
+	}
+
+	newId := db.active.id + 1
+	file, err := os.OpenFile(segmentPath(db.dir, newId), os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o644)
+	if err != nil {
+		return err
+	}
+
+	if err := syncDir(db.dir); err != nil {
+		file.Close()
+		return err
+	}
+
+	seg := &Segment{
+		id:         newId,
+		file:       file,
+		nextOffset: 0,
+	}
+
+	db.segments[newId] = seg
+	db.active = seg
+	return nil
+}
+
 // appendRecord is the only place that writes records, so Put and Delete both
 // follow the sync policy. The caller must hold db.mu.
 func (db *DB) appendRecord(record *Record) (int64, error) {
+	size := headerSize + len(record.key) + len(record.value)
+	if db.active.nextOffset > 0 && db.active.nextOffset+int64(size) > int64(db.maxSegmentSize) {
+		err := db.Rotate()
+		if err != nil {
+			return 0, err
+		}
+	}
 	offset, err := db.active.Append(record)
 	if err != nil {
 		return 0, err
@@ -375,7 +434,7 @@ func main() {
 		log.Fatal("usage: go run . <write|read|delete|dump> [key]")
 	}
 
-	db, err := OpenWithOptions("data", Options{SyncPolicy: SyncAlways})
+	db, err := OpenWithOptions("data", Options{SyncPolicy: SyncAlways, MaxSegmentSize: defaultMaxSegmentSize})
 	if err != nil {
 		log.Fatal(err)
 	}
